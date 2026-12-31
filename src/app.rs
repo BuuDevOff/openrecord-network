@@ -574,7 +574,7 @@ impl<R: Read, W: Write> App<R, W> {
                     all.map(|one| format!("{}:{port}", one.address)).collect()
                 }
             };
-            lines.push(own.join("   "));
+            lines.push(own.join(" · "));
         }
         let title = match (status.on_air, status.watchers.len()) {
             (_, 0) => l.of("No computer receives", "Aucun ordinateur ne reçoit"),
@@ -634,13 +634,13 @@ fn figures_line(reception: &Reception, l: Language) -> String {
         .map_or("-".to_owned(), |ms| ms.to_string());
     let (lost, left_out) = l.of(("lost", "left out"), ("perdus", "sautées"));
     let mut line = format!(
-        "{latency} ms   {}   {} {lost}   {} {left_out}",
+        "{latency} ms · {} · {} {lost} · {} {left_out}",
         rate(status.kbps, l),
         status.lost,
         figures.skipped,
     );
     if let [_, Some(_)] = reception.player.problems() {
-        line += l.of("   no sound", "   pas de son");
+        line += l.of(" · no sound", " · pas de son");
     }
     line
 }

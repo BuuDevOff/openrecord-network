@@ -68,14 +68,24 @@ sends. It looks for other computers only while a source or the mixer uses one.
 
 ## Measured
 
-Both ends on one computer, over loopback, through a network made by the tests. Run
-`cargo test -- --nocapture` for yours.
+Both ends on one computer, over loopback, through a network made by the tests: a real
+program of 1280 x 720 at 60 pictures a second, H.264 at 6 Mb/s and AAC, a buffer of
+100 ms and the sound in use. Run `cargo test -- --nocapture` for yours.
 
-@@MEASURES@@
+| Network | Result |
+|---|---|
+| nothing lost | 188 ms to the picture |
+| 2 % lost, 2 to 5 ms more each way | 188 ms to the picture, the sound within 8 ms of it |
+| cut for 2 seconds | pictures again 0.2 to 0.4 s after it came back |
 
 "To the picture" is from the moment OpenRecord hands a packet to the plugin that sends
 to the moment the other plugin hands the picture to OpenRecord. The encoder before it
-and the display after it are not in it.
+and the display after it are not in it. Of these times, 180 ms are waited on purpose:
+the buffer, and the 80 ms of the sound.
+
+The transport alone, with [`examples/link.rs`](examples/link.rs) between two Linux
+containers on a virtual network and 20 Mb/s of made-up pictures: 0.6 ms on the way for
+the middle one.
 
 ## Limits
 
@@ -99,7 +109,15 @@ and the display after it are not in it.
 - The cards and notifications are in the language of the system, English or French:
   OpenRecord does not tell a plugin which one it shows.
 
-@@UNVERIFIED@@
+Not tried yet:
+
+- two real computers, a cable, Wi-Fi, and a firewall that is on. Discovery and pairing
+  were tried between two containers;
+- a real stream in HEVC, in AV1, with B-frames, or larger than 1280 x 720;
+- macOS: the plugin was neither built nor run there. On Linux the transport was run, and
+  the whole plugin only built;
+- the source, its settings and the shortcuts in the window of OpenRecord. The plugin was
+  run in OpenRecord's plugin host, without its window.
 
 ## For developers
 

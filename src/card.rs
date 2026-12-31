@@ -148,7 +148,7 @@ impl Figures {
     pub fn new(text: String, height: u32) -> Option<Self> {
         let size = (height as f32 / 36.0).max(12.0);
         // Room for the widest letters; the width drawn is measured below.
-        let wide = (text.chars().count() as f32 * size * 0.62 + size * 2.0) as u32;
+        let wide = (text.chars().count() as f32 * size * 0.54 + size * 2.0) as u32;
         let mut pixmap = Pixmap::new(wide, (size * 1.9) as u32)?;
         pixmap.fill(resvg::tiny_skia::Color::from_rgba8(12, 10, 20, 200));
         let family = escaped(&fonts().family);

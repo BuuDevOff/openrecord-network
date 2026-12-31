@@ -67,12 +67,7 @@ pub fn address_of(name: &str) -> Option<Ipv4Addr> {
 
 /// The name of this computer, short enough for a label.
 pub fn computer_name() -> String {
-    let named = ["COMPUTERNAME", "HOSTNAME"]
-        .into_iter()
-        .find_map(|key| std::env::var(key).ok())
-        .or_else(|| std::fs::read_to_string("/etc/hostname").ok())
-        .unwrap_or_default();
-    let name = clean_name(&named);
+    let name = clean_name(&crate::system::computer_name());
     if name.is_empty() {
         "OpenRecord".to_owned()
     } else {

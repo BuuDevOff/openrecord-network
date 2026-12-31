@@ -12,6 +12,7 @@ pub mod decode;
 pub mod link;
 pub mod play;
 pub mod settings;
-mod texts;
+pub mod system;
+pub mod texts;
 pub mod time;
 pub mod transport;

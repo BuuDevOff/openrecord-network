@@ -621,3 +621,69 @@ impl AudioDecoder for MfAac {
         self.collect(first, out)
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn stream(codec: &str) -> StreamVideo {
+        StreamVideo {
+            codec: codec.into(),
+            width: 1920,
+            height: 1080,
+            fps_num: 60,
+            fps_den: 1,
+            framing: "annex-b".into(),
+            config: String::new(),
+        }
+    }
+
+    #[test]
+    fn a_decoder_opens_or_is_named_as_missing() {
+        for codec in ["h264", "hevc", "av1", "vp9"] {
+            let opened = video(&stream(codec)).map(|_| ());
+            eprintln!("{codec}: {opened:?}");
+            match codec {
+                "h264" => assert_eq!(opened, Ok(())),
+                "vp9" => assert_eq!(opened, Err(Problem::Missing("vp9".into()))),
+                _ => assert!(!matches!(opened, Err(Problem::Broken(_)))),
+            }
+        }
+    }
+
+    #[test]
+    fn opus_and_nonsense_do_not_break_the_decoders() {
+        let track = |codec: &str| StreamAudio {
+            codec: codec.into(),
+            sample_rate: 48_000,
+            channels: 2,
+            config: "1190".into(),
+        };
+        let mut encoder =
+            opus2::Encoder::new(48_000, opus2::Channels::Stereo, opus2::Application::Audio)
+                .unwrap();
+        let packet = encoder.encode_vec_float(&[0.25; 1_920], 4_000).unwrap();
+        let mut out = Vec::new();
+        let mut opus = audio(&track("opus")).unwrap();
+        opus.feed(&packet, 7, &mut out).unwrap();
+        assert_eq!((out[0].pts_us, out[0].samples.len()), (7, 1_920));
+        let mut aac = audio(&track("aac")).unwrap();
+        for seed in 0..50_u8 {
+            // Refused or not, it ends.
+            let _ = aac.feed(&[seed; 300], i64::from(seed) * 21_333, &mut out);
+            let _ = opus.feed(&[seed; 300], 0, &mut out);
+        }
+        let mut h264 = video(&stream("h264")).unwrap();
+        let mut pictures = Vec::new();
+        for seed in 0..50_u8 {
+            let mut unit = vec![0, 0, 0, 1, 0x65];
+            unit.extend([seed; 300]);
+            let _ = h264.feed(
+                &unit,
+                i64::from(seed) * 16_667,
+                &mut Vec::new(),
+                &mut pictures,
+            );
+        }
+    }
+}

@@ -9,6 +9,7 @@ use or_network::app::{App, PLUGIN_ID, PLUGIN_VERSION};
 use or_network::decode::System;
 
 fn main() -> ExitCode {
+    or_network::system::prepare();
     let run = || -> Result<(), SdkError> {
         // The output waits for a whole message: a picture is one write.
         let (input, output) = (io::stdin().lock(), io::stdout().lock());

@@ -73,11 +73,11 @@ fn send(link: &Arc<Link>) {
                 track,
                 pts_us: at.as_micros() as i64,
                 dts_us: at.as_micros() as i64,
-                keyframe: n % 120 == 0 || track != Track::Video,
+                keyframe: n.is_multiple_of(120) || track != Track::Video,
                 data: data.clone(),
             });
         }
-        if n % 120 == 0 {
+        if n.is_multiple_of(120) {
             for one in sender.status().watchers {
                 println!("{one:?}");
             }

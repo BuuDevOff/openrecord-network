@@ -21,8 +21,11 @@ use openrecord_plugin_kit::sdk::{PluginSession, STORE_FOLDER};
 use or_network::app::{App, PLUGIN_ID, PLUGIN_VERSION};
 use or_network::book::Kept;
 use or_network::decode::System;
+use or_network::texts::Language;
 use or_network::time::now_us;
-use or_network::transport::Track;
+use or_network::transport::{MediaPacket, Track};
+use resvg::tiny_skia::{FilterQuality, Pixmap, PixmapPaint, Transform};
+use resvg::usvg::{Options, Tree};
 use support::network::{Network, Weather};
 use support::streams::{number, program, Program, FPS};
 use support::{free_port, HERE, PATIENCE};
@@ -56,7 +59,9 @@ impl Host {
         let plugin = std::thread::spawn(move || {
             let session =
                 PluginSession::connect(plugin_in, plugin_out, PLUGIN_ID, PLUGIN_VERSION).unwrap();
-            let _ = App::new(session, Arc::new(System), own).run();
+            let _ = App::new(session, Arc::new(System), own)
+                .in_language(Language::English)
+                .run();
         });
         let (send, messages) = channel();
         let reader = std::thread::spawn(move || {
@@ -167,6 +172,21 @@ impl Host {
     }
 }
 
+/// Hand one packet of the program to the plugin.
+fn hand(host: &mut Host, packet: &MediaPacket) {
+    let message = HostMessage::Packet {
+        audio_track: match packet.track {
+            Track::Video => None,
+            Track::Audio(track) => Some(track),
+        },
+        pts_us: packet.pts_us,
+        dts_us: packet.dts_us,
+        keyframe: packet.keyframe,
+        bytes: packet.data.len() as u32,
+    };
+    write_frame_with(&mut host.output, &message, &packet.data).unwrap();
+}
+
 /// Hands `program` to `host` at its own pace, ticking once a second, and
 /// gives when it started, on the clock of [`now_us`].
 fn play(mut host: Host, program: Program) -> JoinHandle<Host> {
@@ -181,17 +201,7 @@ fn play(mut host: Host, program: Program) -> JoinHandle<Host> {
                 host.tick();
                 while !matches!(host.next().0, PluginMessage::Pong { .. }) {}
             }
-            let message = HostMessage::Packet {
-                audio_track: match packet.track {
-                    Track::Video => None,
-                    Track::Audio(track) => Some(track),
-                },
-                pts_us: packet.pts_us,
-                dts_us: packet.dts_us,
-                keyframe: packet.keyframe,
-                bytes: packet.data.len() as u32,
-            };
-            write_frame_with(&mut host.output, &message, &packet.data).unwrap();
+            hand(&mut host, packet);
         }
         host.say(&HostMessage::StreamEnd {});
         host
@@ -209,6 +219,15 @@ struct Seen {
     /// When a beep started to be heard.
     beeps: Vec<i64>,
     longest_answer: Duration,
+    /// How long each new picture took to come, once asked for.
+    answers: Vec<i64>,
+    asked: u64,
+}
+
+fn pixmap(width: u32, height: u32, rgba: &[u8]) -> Pixmap {
+    let mut pixmap = Pixmap::new(width, height).unwrap();
+    pixmap.data_mut().copy_from_slice(rgba);
+    pixmap
 }
 
 impl Seen {
@@ -217,9 +236,8 @@ impl Seen {
         let Some((width, height, rgba)) = &self.last else {
             return;
         };
-        let mut pixmap = resvg::tiny_skia::Pixmap::new(*width, *height).unwrap();
-        pixmap.data_mut().copy_from_slice(rgba);
         let folder = PathBuf::from(env!("CARGO_TARGET_TMPDIR"));
+        let pixmap = pixmap(*width, *height, rgba);
         pixmap.save_png(folder.join(format!("{name}.png"))).unwrap();
     }
 }
@@ -265,6 +283,7 @@ fn watch(host: &mut Host, seconds: u64, mut at_second: impl FnMut(u64)) -> Seen 
                     let at = now_us();
                     let size = (width as usize, height as usize);
                     seen.last = Some((width, height, payload.clone()));
+                    seen.answers.push(asked.elapsed().as_micros() as i64);
                     if size != (WIDTH, HEIGHT) {
                         continue;
                     }
@@ -288,6 +307,7 @@ fn watch(host: &mut Host, seconds: u64, mut at_second: impl FnMut(u64)) -> Seen 
                 _ => {}
             }
         }
+        seen.asked = frame;
         seen.longest_answer = seen.longest_answer.max(asked.elapsed());
     }
     seen
@@ -368,6 +388,14 @@ fn a_program_crosses_a_bad_network_with_its_sound_together() {
 
     seen.save("receives");
 
+    eprintln!(
+        "{} pictures of {} asked, each in {} us, first {:?}",
+        seen.pictures.len(),
+        seen.asked,
+        median(seen.answers.clone()),
+        seen.pictures.first().map(|(at, n)| (at - started, n))
+    );
+
     // Once it settled, every picture is there, in order, and on time.
     let settled: Vec<_> = seen
         .pictures
@@ -441,4 +469,122 @@ fn a_cut_freezes_the_picture_and_it_comes_back_by_itself() {
         "cut for 2 s: pictures again {} ms after it ended",
         back / 1_000
     );
+}
+
+/// The next picture given to `host`, asked for as source `picture`.
+fn picture_of(host: &mut Host, picture: u32) -> Pixmap {
+    host.ask_picture(picture);
+    loop {
+        if let (PluginMessage::VideoFrame { width, height, .. }, rgba) = host.next() {
+            return pixmap(width, height, &rgba);
+        }
+    }
+}
+
+fn drawn(svg: &str) -> Pixmap {
+    let mut options = Options::default();
+    options.fontdb_mut().load_system_fonts();
+    let tree = Tree::from_str(svg, &options).unwrap();
+    let size = tree.size();
+    let mut pixmap = Pixmap::new(size.width() as u32, size.height() as u32).unwrap();
+    resvg::render(&tree, Transform::default(), &mut pixmap.as_mut());
+    pixmap
+}
+
+/// Makes the pictures of `listing/` from what two plugins show.
+#[test]
+#[ignore = "writes in the repository"]
+fn pictures_of_the_listing() {
+    // The name of this computer is nobody's business.
+    std::env::set_var("COMPUTERNAME", "Streaming PC");
+    let made = program(9, WIDTH as u32, HEIGHT as u32, 12_000);
+    let port = free_port();
+    let (sender, code) = on_air("listing-sends", port, &made);
+    let mut receiver = Host::new("listing-receives");
+    let mut settings = receive_from(port, &code);
+    settings.push(("figures", "true".into()));
+    receiver.settings(1, &settings);
+    let sending = play(sender, made);
+    let seen = watch(&mut receiver, 6, |_| {});
+    let (width, height, rgba) = seen.last.unwrap();
+    let receiving = pixmap(width, height, &rgba);
+    let mut sender = sending.join().unwrap();
+    receiver.stop();
+    // The program ended meanwhile: the card is asked for in another one.
+    let made = program(8, WIDTH as u32, HEIGHT as u32, 12_000);
+    let mut receiver =
+        Host::again(PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("listing-receives"));
+    receiver.settings(1, &receive_from(port, ""));
+    let own = [
+        ("role", "send".to_owned()),
+        ("interface", HERE.to_owned()),
+        ("port", port.to_string()),
+        ("name", "Gaming".to_owned()),
+    ];
+    sender.settings(1, &own);
+    sender.say(&HostMessage::StreamStart {
+        video: made.layout.video.clone(),
+        audio: made.layout.audio.clone(),
+    });
+    let watching = std::thread::spawn(move || {
+        watch(&mut receiver, 6, |_| {});
+        receiver.stop();
+    });
+    let (sender, card) = play_and_look(sender, made);
+    sender.stop();
+    watching.join().unwrap();
+
+    let folder = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("listing");
+    card.save_png(folder.join("sending.png")).unwrap();
+    receiving.save_png(folder.join("receiving.png")).unwrap();
+    let logo = std::fs::read_to_string(folder.join("logo.svg")).unwrap();
+    drawn(&logo).save_png(folder.join("logo.png")).unwrap();
+    let mut banner = drawn(BANNER);
+    for (shown, left) in [(&card, 60.0), (&receiving, 840.0)] {
+        let scale = 700.0 / shown.width() as f32;
+        let place = Transform::from_row(scale, 0.0, 0.0, scale, left, 330.0);
+        let paint = PixmapPaint {
+            quality: FilterQuality::Bicubic,
+            ..PixmapPaint::default()
+        };
+        banner.draw_pixmap(0, 0, shown.as_ref(), &paint, place, None);
+    }
+    banner.save_png(folder.join("banner.png")).unwrap();
+}
+
+const BANNER: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" width="1600" height="900">
+<rect width="1600" height="900" fill="#0c0a14"/>
+<g font-family="Segoe UI" fill="#f5f3ff">
+<text x="60" y="150" font-size="84" font-weight="700">OR Network</text>
+<text x="60" y="214" font-size="34" fill="#a1a1aa">The program of one computer on another, over your local network</text>
+<text x="60" y="800" font-size="32">The computer that sends</text>
+<text x="840" y="800" font-size="32">The one that receives (a test picture)</text></g>
+<g fill="none" stroke="#7c3aed" stroke-width="3"><rect x="57" y="327" width="706" height="400" rx="4"/><rect x="837" y="327" width="706" height="400" rx="4"/></g>
+<path d="M778 526h40M804 512l14 14-14 14" fill="none" stroke="#a78bfa" stroke-width="6" stroke-linecap="round" stroke-linejoin="round"/>
+</svg>"##;
+
+/// Play `program`, and look at source 1 of `host` near its end.
+fn play_and_look(mut host: Host, program: Program) -> (Host, Pixmap) {
+    let start = Instant::now();
+    let mut card = None;
+    let mut ticked = 0;
+    for packet in &program.packets {
+        let at = Duration::from_micros(u64::try_from(packet.dts_us).unwrap_or(0));
+        std::thread::sleep(at.saturating_sub(start.elapsed()));
+        if start.elapsed().as_secs() > ticked {
+            ticked += 1;
+            host.tick();
+            while !matches!(host.next().0, PluginMessage::Pong { .. }) {}
+            if ticked == 5 {
+                // The rate is counted from one look to the next.
+                picture_of(&mut host, 1);
+            }
+        }
+        if ticked == 6 && card.is_none() {
+            card = Some(picture_of(&mut host, 1));
+        }
+        hand(&mut host, packet);
+    }
+    host.say(&HostMessage::StreamEnd {});
+    (host, card.unwrap())
 }

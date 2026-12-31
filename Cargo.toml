@@ -39,9 +39,18 @@ windows = { version = "0.101", default-features = false, features = [
     "Win32_Foundation",
     "Win32_Media_MediaFoundation",
     "Win32_System_Com",
+    "Win32_System_SystemInformation",
 ] }
 # The sound of a computer that streams in Opus. libopus is built with CMake.
 opus2 = { version = "0.4", default-features = false, features = ["backend-libopus", "bundled"] }
+
+[target.'cfg(windows)'.dev-dependencies]
+# OpenRecord's plugin host, to try the plugin as a user has it.
+openrecord-application = { git = "https://github.com/BuuDevOff/OpenRecord" }
+openrecord-domain = { git = "https://github.com/BuuDevOff/OpenRecord" }
+openrecord-media-core = { git = "https://github.com/BuuDevOff/OpenRecord" }
+openrecord-platform = { git = "https://github.com/BuuDevOff/OpenRecord" }
+openrecord-plugins = { git = "https://github.com/BuuDevOff/OpenRecord" }
 
 [profile.release]
 lto = true
@@ -52,3 +61,5 @@ strip = true
 # information goes past.
 [profile.dev]
 debug = 0
+# The tests play a real program: pixels are too slow without it.
+opt-level = 2

@@ -137,6 +137,13 @@ impl<R: Read, W: Write> App<R, W> {
         }
     }
 
+    /// Write the cards in `language` rather than in the one of the system.
+    #[must_use]
+    pub fn in_language(mut self, language: Language) -> Self {
+        self.language = language;
+        self
+    }
+
     pub fn run(&mut self) -> Result<(), SdkError> {
         if self.session.holds("hotkeys") {
             self.session.offer_actions(settings::actions())?;
@@ -147,8 +154,7 @@ impl<R: Read, W: Write> App<R, W> {
                 Event::Tick(_) => self.tick()?,
                 Event::Draw(asked) => self.draw(asked)?,
                 Event::PictureSettings { picture, settings } => {
-                    let wanted = Wanted::read(&settings);
-                    self.sources.insert(picture, Source::new(wanted, now_us()));
+                    self.set(picture, Wanted::read(&settings));
                 }
                 Event::PictureEnd(picture) => {
                     self.sources.remove(&picture);
@@ -167,6 +173,19 @@ impl<R: Read, W: Write> App<R, W> {
                 _ => {}
             }
         }
+    }
+
+    /// Take what the user set for `picture`, again and again while they do.
+    fn set(&mut self, picture: u32, wanted: Wanted) {
+        let mut source = Source::new(wanted, now_us());
+        if let Some(before) = self.sources.get(&picture) {
+            let same_way = key_of(&before.wanted) == key_of(&source.wanted);
+            let same_place = before.wanted.sending() == source.wanted.sending();
+            if same_way && same_place && before.wanted.sends == source.wanted.sends {
+                source.since = before.since;
+            }
+        }
+        self.sources.insert(picture, source);
     }
 
     /// The part that is on the network, started when it is first needed.
@@ -547,11 +566,14 @@ impl<R: Read, W: Write> App<R, W> {
             ));
         }
         if let Some(port) = status.port {
-            let own: Vec<String> = lan::interfaces()
-                .iter()
-                .take(3)
-                .map(|one| format!("{}:{port}", one.address))
-                .collect();
+            let on = self.sender.as_ref().map(|(_, on)| on.interface.as_str());
+            let own: Vec<String> = match on.and_then(lan::address_of) {
+                Some(one) if !one.is_unspecified() => vec![format!("{one}:{port}")],
+                _ => {
+                    let all = lan::interfaces().into_iter().take(3);
+                    all.map(|one| format!("{}:{port}", one.address)).collect()
+                }
+            };
             lines.push(own.join("   "));
         }
         let title = match (status.on_air, status.watchers.len()) {

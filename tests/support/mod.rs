@@ -6,12 +6,14 @@ pub mod network;
 #[cfg(windows)]
 pub mod streams;
 
+use std::path::Path;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use bytes::Bytes;
 use openrecord_plugin_kit::protocol::media::{StreamAudio, StreamVideo};
-use or_network::book::{Book, Kept, Sending, SharedBook};
+use openrecord_plugin_kit::sdk::STORE_FOLDER;
+use or_network::book::{Book, Kept, Known, Role, Sending, SharedBook};
 use or_network::link::identity::Identity;
 use or_network::link::Link;
 use or_network::transport::{Arrived, Layout, MediaPacket, Sink, Track};
@@ -121,5 +123,33 @@ impl Sink for Recorder {
 
     fn clock_offset(&self, offset_us: i64) {
         *self.offset.lock().unwrap() = Some(offset_us);
+    }
+}
+
+/// Store in two data folders that they know each other, and how the first
+/// sends.
+pub fn acquaint(sends: &Path, receives: &Path, sending: Sending) {
+    let [sender, receiver] = [(); 2].map(|()| Identity::make().unwrap());
+    let kept = |of: &Identity, role, sending| Kept {
+        known: vec![Known {
+            fingerprint: of.fingerprint(),
+            name: "The other".into(),
+            role,
+            address: None,
+        }],
+        sending,
+    };
+    let receiving = Sending {
+        interface: HERE.into(),
+        ..Sending::default()
+    };
+    for (folder, own, kept) in [
+        (sends, &sender, kept(&receiver, Role::Receives, sending)),
+        (receives, &receiver, kept(&sender, Role::Sends, receiving)),
+    ] {
+        let store = folder.join(STORE_FOLDER);
+        std::fs::create_dir_all(&store).unwrap();
+        std::fs::write(store.join("book"), serde_json::to_string(&kept).unwrap()).unwrap();
+        std::fs::write(store.join("identity"), serde_json::to_string(own).unwrap()).unwrap();
     }
 }

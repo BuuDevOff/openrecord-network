@@ -24,7 +24,7 @@ not speak to NDI devices or programs, and nothing of the NDI SDK is in it.
 
 ## Install
 
-You need a version of OpenRecord with host API 0.1.4, on both computers.
+Needs an OpenRecord version after 1.0.0-beta.1 (host API 0.1.4), on both computers.
 
 ```sh
 or plugin add https://github.com/BuuDevOff/openrecord-network

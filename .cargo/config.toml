@@ -1,0 +1,6 @@
+# The C runtime inside the program: a clean Windows does not have it.
+[target.x86_64-pc-windows-msvc]
+rustflags = ["-C", "target-feature=+crt-static"]
+
+[env]
+CMAKE_TOOLCHAIN_FILE_x86_64-pc-windows-msvc = { value = "tools/cmake/msvc-runtime.cmake", relative = true }

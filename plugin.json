@@ -1,0 +1,20 @@
+{
+  "format": "openrecord.plugin",
+  "version": 6,
+  "id": "studio.openrecord.network",
+  "name": "OR Network",
+  "plugin_version": "1.0.0",
+  "publisher": "OpenRecord",
+  "license": "MIT",
+  "kind": "media-process",
+  "host_api": "0.1.4",
+  "capabilities": [
+    "stream-output",
+    "video-source",
+    "audio-source",
+    "notify",
+    "hotkeys",
+    { "storage": { "quota_bytes": 262144 } }
+  ],
+  "limits": { "memory_bytes": 536870912 }
+}

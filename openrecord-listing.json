@@ -1,0 +1,30 @@
+{
+  "title": "OR Network",
+  "author": "BuuDevOff",
+  "description": "Sends the program of OpenRecord to another computer of your local network, picture and sound, for a setup with two PCs.",
+  "local_description": {
+    "fr-FR": "Envoie le programme d'OpenRecord à un autre ordinateur de votre réseau local, image et son, pour une installation à deux PC."
+  },
+  "logo": "https://github.com/BuuDevOff/openrecord-network/releases/download/v1.0.0/logo.png",
+  "banner": "https://github.com/BuuDevOff/openrecord-network/releases/download/v1.0.0/banner.png",
+  "image": [
+    {
+      "url": "https://github.com/BuuDevOff/openrecord-network/releases/download/v1.0.0/sending.png",
+      "alt": "The source that shows how this computer sends: one computer receives, with its rate and its losses."
+    },
+    {
+      "url": "https://github.com/BuuDevOff/openrecord-network/releases/download/v1.0.0/receiving.png",
+      "alt": "A test picture received from another plugin, with the figures of the reception at the top left."
+    }
+  ],
+  "contact": "contact@openrecord.studio",
+  "file": "studio.openrecord.network-1.0.0.orplugin",
+  "category": "source",
+  "tags": ["network", "two pc", "dual pc", "lan", "source"],
+  "details": "Install it on both computers. The one you play on goes live with the OR Network channel; the other one adds the OR Network source and types a code, once.\n\n- No second encoding: what your encoder made is sent as it is, in H.264, HEVC or AV1\n- Picture and sound kept together, with a delay you set\n- Encrypted, on the local network only\n- Connects again by itself\n\nReceiving works on Windows. Windows, Linux and macOS can send. It sends your program, not a single source. It uses a transport of its own, OpenRecord Link: it is not NDI and does not speak to NDI devices.",
+  "local_details": {
+    "fr-FR": "Installez-la sur les deux ordinateurs. Celui sur lequel vous jouez lance le stream avec le canal OR Network ; l'autre ajoute la source OR Network et tape un code, une seule fois.\n\n- Pas de second encodage : ce que votre encodeur a produit part tel quel, en H.264, HEVC ou AV1\n- Image et son gardés ensemble, avec un délai que vous réglez\n- Chiffré, sur le réseau local seulement\n- Se reconnecte seule\n\nLa réception marche sous Windows. Windows, Linux et macOS peuvent envoyer. Elle envoie votre programme, pas une source seule. Elle utilise son propre transport, OpenRecord Link : ce n'est pas du NDI et elle ne parle pas aux appareils NDI."
+  },
+  "news": "First version.",
+  "local_news": { "fr-FR": "Première version." }
+}

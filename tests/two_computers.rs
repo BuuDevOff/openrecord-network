@@ -1,0 +1,444 @@
+//! Two of the plugin, each with an OpenRecord made by the test at the other
+//! end of its pipes: one is given a real program, the other shows it and is
+//! heard. The network between them loses, delays and stops.
+#![cfg(windows)]
+
+mod support;
+
+use std::collections::BTreeMap;
+use std::io::{pipe, PipeWriter};
+use std::path::PathBuf;
+use std::sync::mpsc::{channel, Receiver};
+use std::sync::Arc;
+use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
+
+use openrecord_plugin_kit::protocol::media::{read_payload, samples_from_bytes};
+use openrecord_plugin_kit::protocol::{
+    read_frame, write_frame, write_frame_with, Call, HostMessage, Outcome, PluginMessage,
+};
+use openrecord_plugin_kit::sdk::{PluginSession, STORE_FOLDER};
+use or_network::app::{App, PLUGIN_ID, PLUGIN_VERSION};
+use or_network::book::Kept;
+use or_network::decode::System;
+use or_network::time::now_us;
+use or_network::transport::Track;
+use support::network::{Network, Weather};
+use support::streams::{number, program, Program, FPS};
+use support::{free_port, HERE, PATIENCE};
+
+const WIDTH: usize = 1280;
+const HEIGHT: usize = 720;
+
+/// An OpenRecord that asks what the test tells it to.
+struct Host {
+    output: PipeWriter,
+    messages: Receiver<(PluginMessage, Vec<u8>)>,
+    folder: PathBuf,
+    notified: Vec<String>,
+    seq: u64,
+    threads: Vec<JoinHandle<()>>,
+}
+
+impl Host {
+    fn new(name: &str) -> Self {
+        let folder = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(name);
+        let _ = std::fs::remove_dir_all(&folder);
+        std::fs::create_dir_all(folder.join(STORE_FOLDER)).unwrap();
+        Self::again(folder)
+    }
+
+    /// The plugin started in a folder that is there.
+    fn again(folder: PathBuf) -> Self {
+        let (plugin_in, mut output) = pipe().unwrap();
+        let (mut input, plugin_out) = pipe().unwrap();
+        let own = folder.clone();
+        let plugin = std::thread::spawn(move || {
+            let session =
+                PluginSession::connect(plugin_in, plugin_out, PLUGIN_ID, PLUGIN_VERSION).unwrap();
+            let _ = App::new(session, Arc::new(System), own).run();
+        });
+        let (send, messages) = channel();
+        let reader = std::thread::spawn(move || {
+            while let Ok(Some(message)) = read_frame::<_, PluginMessage>(&mut input) {
+                let bytes = match &message {
+                    PluginMessage::VideoFrame { bytes, .. }
+                    | PluginMessage::SoundBlock { bytes, .. } => *bytes,
+                    _ => 0,
+                };
+                let payload = read_payload(&mut input, bytes).unwrap();
+                if send.send((message, payload)).is_err() {
+                    return;
+                }
+            }
+        });
+        let granted = [
+            "stream-output",
+            "video-source",
+            "audio-source",
+            "notify",
+            "hotkeys",
+            "storage",
+        ];
+        write_frame(
+            &mut output,
+            &HostMessage::Hello {
+                protocol: 1,
+                host_api: "0.1.4".into(),
+                plugin_id: PLUGIN_ID.into(),
+                granted: granted.map(str::to_owned).to_vec(),
+            },
+        )
+        .unwrap();
+        Self {
+            output,
+            messages,
+            folder,
+            notified: Vec::new(),
+            seq: 0,
+            threads: vec![plugin, reader],
+        }
+    }
+
+    fn say(&mut self, message: &HostMessage) {
+        write_frame(&mut self.output, message).unwrap();
+    }
+
+    fn tick(&mut self) {
+        self.seq += 1;
+        let seq = self.seq;
+        self.say(&HostMessage::Ping { seq });
+    }
+
+    /// The next answer to a question, doing what is asked meanwhile.
+    fn next(&mut self) -> (PluginMessage, Vec<u8>) {
+        loop {
+            let (message, payload) = self.messages.recv_timeout(PATIENCE).expect("an answer");
+            let PluginMessage::Request { id, call } = message else {
+                if matches!(message, PluginMessage::Welcome { .. }) {
+                    continue;
+                }
+                return (message, payload);
+            };
+            assert!(call.is_well_formed(), "{call:?}");
+            match call {
+                Call::Store { key, value } => {
+                    std::fs::write(self.folder.join(STORE_FOLDER).join(key), value).unwrap();
+                }
+                Call::Notify { text } => self.notified.push(text),
+                _ => {}
+            }
+            let outcome = Outcome::Done;
+            self.say(&HostMessage::Reply { id, outcome });
+        }
+    }
+
+    fn settings(&mut self, picture: u32, values: &[(&str, String)]) {
+        let own = |(key, value): &(&str, String)| ((*key).to_owned(), value.clone());
+        let settings: BTreeMap<_, _> = values.iter().map(own).collect();
+        self.say(&HostMessage::PictureSettings { picture, settings });
+    }
+
+    fn ask_picture(&mut self, picture: u32) {
+        self.seq += 1;
+        self.say(&HostMessage::DrawFrame {
+            seq: self.seq,
+            time_us: now_us() as u64,
+            picture: Some(picture),
+        });
+    }
+
+    fn ask_sound(&mut self) {
+        self.seq += 1;
+        self.say(&HostMessage::MakeSound {
+            seq: self.seq,
+            ms: 20,
+        });
+    }
+
+    fn stop(mut self) -> PathBuf {
+        self.say(&HostMessage::Shutdown {});
+        while !matches!(self.next().0, PluginMessage::Goodbye {}) {}
+        drop(self.output);
+        for thread in self.threads {
+            thread.join().unwrap();
+        }
+        self.folder
+    }
+}
+
+/// Hands `program` to `host` at its own pace, ticking once a second, and
+/// gives when it started, on the clock of [`now_us`].
+fn play(mut host: Host, program: Program) -> JoinHandle<Host> {
+    std::thread::spawn(move || {
+        let start = Instant::now();
+        let mut ticked = 0;
+        for packet in &program.packets {
+            let at = Duration::from_micros(u64::try_from(packet.dts_us).unwrap_or(0));
+            std::thread::sleep(at.saturating_sub(start.elapsed()));
+            if start.elapsed().as_secs() > ticked {
+                ticked += 1;
+                host.tick();
+                while !matches!(host.next().0, PluginMessage::Pong { .. }) {}
+            }
+            let message = HostMessage::Packet {
+                audio_track: match packet.track {
+                    Track::Video => None,
+                    Track::Audio(track) => Some(track),
+                },
+                pts_us: packet.pts_us,
+                dts_us: packet.dts_us,
+                keyframe: packet.keyframe,
+                bytes: packet.data.len() as u32,
+            };
+            write_frame_with(&mut host.output, &message, &packet.data).unwrap();
+        }
+        host.say(&HostMessage::StreamEnd {});
+        host
+    })
+}
+
+/// What the receiving OpenRecord saw and heard.
+#[derive(Default)]
+struct Seen {
+    /// The last picture of any size.
+    last: Option<(u32, u32, Vec<u8>)>,
+    /// When each picture was given, and its number.
+    pictures: Vec<(i64, usize)>,
+    flashes: Vec<i64>,
+    /// When a beep started to be heard.
+    beeps: Vec<i64>,
+    longest_answer: Duration,
+}
+
+impl Seen {
+    /// Keep the last picture as a file, to look at.
+    fn save(&self, name: &str) {
+        let Some((width, height, rgba)) = &self.last else {
+            return;
+        };
+        let mut pixmap = resvg::tiny_skia::Pixmap::new(*width, *height).unwrap();
+        pixmap.data_mut().copy_from_slice(rgba);
+        let folder = PathBuf::from(env!("CARGO_TARGET_TMPDIR"));
+        pixmap.save_png(folder.join(format!("{name}.png"))).unwrap();
+    }
+}
+
+/// Show source 1 and hear the plugin for `seconds`, as OpenRecord does.
+fn watch(host: &mut Host, seconds: u64, mut at_second: impl FnMut(u64)) -> Seen {
+    let mut seen = Seen::default();
+    let start = Instant::now();
+    let (mut frame, mut block, mut second) = (0_u64, 0_u64, 0_u64);
+    let mut silent = true;
+    // The first blocks are asked for at once, then one for each played.
+    let mut plays = now_us();
+    for _ in 0..4 {
+        host.ask_sound();
+    }
+    let mut owed = 4;
+    while start.elapsed() < Duration::from_secs(seconds) {
+        let next_frame = Duration::from_micros(frame * 16_667);
+        let next_block = Duration::from_millis(block * 20);
+        let next = next_frame.min(next_block);
+        std::thread::sleep(next.saturating_sub(start.elapsed()));
+        let asked = Instant::now();
+        if next_block <= next_frame {
+            block += 1;
+            host.ask_sound();
+            owed += 1;
+        } else {
+            frame += 1;
+            host.ask_picture(1);
+            owed += 1;
+        }
+        if start.elapsed().as_secs() > second {
+            second += 1;
+            at_second(second);
+            host.tick();
+            owed += 1;
+        }
+        while owed > 0 {
+            owed -= 1;
+            let (answer, payload) = host.next();
+            match answer {
+                PluginMessage::VideoFrame { width, height, .. } => {
+                    let at = now_us();
+                    let size = (width as usize, height as usize);
+                    seen.last = Some((width, height, payload.clone()));
+                    if size != (WIDTH, HEIGHT) {
+                        continue;
+                    }
+                    let (n, flashes) = number(&payload, WIDTH, HEIGHT);
+                    if payload[..64].iter().all(|b| *b == payload[0]) || n > 0 {
+                        seen.pictures.push((at, n));
+                    }
+                    if flashes && n % FPS as usize == 0 {
+                        seen.flashes.push(at);
+                    }
+                }
+                PluginMessage::SoundBlock { .. } => {
+                    let samples = samples_from_bytes(&payload);
+                    let loud = samples.iter().position(|s| s.abs() > 0.1);
+                    if let (Some(first), true) = (loud, silent) {
+                        seen.beeps.push(plays + (first / 2) as i64 * 1_000 / 48);
+                    }
+                    silent = loud.is_none();
+                    plays += 20_000;
+                }
+                _ => {}
+            }
+        }
+        seen.longest_answer = seen.longest_answer.max(asked.elapsed());
+    }
+    seen
+}
+
+fn receive_from(port: u16, code: &str) -> Vec<(&'static str, String)> {
+    vec![
+        ("role", "receive".into()),
+        ("from", "address".into()),
+        ("address", format!("{HERE}:{port}")),
+        ("interface", HERE.into()),
+        ("code", code.into()),
+        ("latency", "100".into()),
+    ]
+}
+
+/// A computer that is live with `program`, and its code. How it sends is
+/// stored before it starts: nothing listens outside of this computer.
+fn on_air(name: &str, port: u16, program: &Program) -> (Host, String) {
+    let folder = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(name);
+    let _ = std::fs::remove_dir_all(&folder);
+    std::fs::create_dir_all(folder.join(STORE_FOLDER)).unwrap();
+    let sending = support::sending(port);
+    let kept = Kept {
+        sending,
+        ..Kept::default()
+    };
+    let kept = serde_json::to_string(&kept).unwrap();
+    std::fs::write(folder.join(STORE_FOLDER).join("book"), kept).unwrap();
+    let mut host = Host::again(folder);
+    host.say(&HostMessage::StreamStart {
+        video: program.layout.video.clone(),
+        audio: program.layout.audio.clone(),
+    });
+    let deadline = Instant::now() + PATIENCE;
+    while host.notified.is_empty() {
+        assert!(Instant::now() < deadline, "no code was told");
+        host.tick();
+        while !matches!(host.next().0, PluginMessage::Pong { .. }) {}
+    }
+    let figures = |text: &String| -> String { text.chars().filter(char::is_ascii_digit).collect() };
+    let code = host.notified.first().map(figures).unwrap();
+    assert_eq!(code.len(), 8);
+    (host, code)
+}
+
+fn median(mut all: Vec<i64>) -> i64 {
+    all.sort_unstable();
+    all[all.len() / 2]
+}
+
+/// How far the beeps are from the flashes, in the middle.
+fn apart(seen: &Seen) -> i64 {
+    let nearest = |flash: &i64| {
+        let away = seen.beeps.iter().map(|beep| beep - flash);
+        away.min_by_key(|away| away.abs())
+    };
+    median(seen.flashes.iter().filter_map(nearest).collect())
+}
+
+#[test]
+fn a_program_crosses_a_bad_network_with_its_sound_together() {
+    let made = program(12, WIDTH as u32, HEIGHT as u32, 6_000);
+    let port = free_port();
+    let (sender, code) = on_air("sends", port, &made);
+    let weather = Weather {
+        lost: 20,
+        delay: Duration::from_millis(2),
+        jitter: Duration::from_millis(3),
+    };
+    let network = Network::to(port, weather);
+    let mut receiver = Host::new("receives");
+    receiver.settings(1, &receive_from(network.port, &code));
+    let started = now_us();
+    let sending = play(sender, made);
+    let seen = watch(&mut receiver, 11, |_| {});
+    let sender = sending.join().unwrap();
+
+    seen.save("receives");
+
+    // Once it settled, every picture is there, in order, and on time.
+    let settled: Vec<_> = seen
+        .pictures
+        .iter()
+        .filter(|(at, _)| at - started > 4_000_000)
+        .collect();
+    assert!(settled.len() > 350, "{} pictures", settled.len());
+    assert!(settled.windows(2).all(|two| two[0].1 < two[1].1));
+    let missing = settled
+        .windows(2)
+        .filter(|two| two[1].1 - two[0].1 > 2)
+        .count();
+    assert!(missing <= 5, "{missing} holes");
+    let delay = median(
+        settled
+            .iter()
+            .map(|(at, n)| at - started - *n as i64 * 16_667)
+            .collect(),
+    );
+    let apart = apart(&seen);
+    eprintln!(
+        "2 % lost, 2 to 5 ms each way, buffer 100 ms: {} us from the packet to the picture, sound {apart} us after it, longest answer {:?}",
+        delay, seen.longest_answer
+    );
+    // The buffer, and the lead OpenRecord takes for the sound.
+    assert!((180_000..230_000).contains(&delay), "{delay} us");
+    assert!(apart.abs() < 30_000, "{apart} us apart");
+    assert!(seen.beeps.len() >= 6, "{:?}", seen.beeps);
+
+    // Paired for good: both start again and no code is typed.
+    let folders = [sender.stop(), receiver.stop()];
+    for folder in &folders {
+        let kept = std::fs::read_to_string(folder.join(STORE_FOLDER).join("book")).unwrap();
+        assert!(kept.contains("fingerprint"), "{kept}");
+    }
+}
+
+#[test]
+fn a_cut_freezes_the_picture_and_it_comes_back_by_itself() {
+    let made = program(12, WIDTH as u32, HEIGHT as u32, 6_000);
+    let port = free_port();
+    let (sender, code) = on_air("sends-cut", port, &made);
+    let network = Network::to(port, Weather::default());
+    let mut receiver = Host::new("receives-cut");
+    receiver.settings(1, &receive_from(network.port, &code));
+    let started = now_us();
+    let sending = play(sender, made);
+    let seen = watch(&mut receiver, 11, |second| match second {
+        3 => network.cut(true),
+        5 => network.cut(false),
+        _ => {}
+    });
+    seen.save("receives-cut");
+    sending.join().unwrap().stop();
+    receiver.stop();
+    let at = |from: i64, to: i64| {
+        let during = |at: i64| (from..to).contains(&((at - started) / 1_000_000));
+        seen.pictures
+            .iter()
+            .filter(|(when, _)| during(*when))
+            .count()
+    };
+    assert!(at(2, 3) > 40, "{}", at(2, 3));
+    assert!(at(9, 11) > 100, "{} after the cut", at(9, 11));
+    let back = seen
+        .pictures
+        .iter()
+        .find(|(when, _)| when - started > 5_000_000);
+    let back = back.unwrap().0 - started - 5_000_000;
+    eprintln!(
+        "cut for 2 s: pictures again {} ms after it ended",
+        back / 1_000
+    );
+}
